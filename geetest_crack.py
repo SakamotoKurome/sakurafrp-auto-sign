@@ -23,9 +23,14 @@ from cryptography.hazmat.primitives import padding, serialization
 from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 
 
+class CaptchaRefreshLimited(RuntimeError):
+    """GeeTest 限流（refresh too much）异常，应终止重试而非继续刷新"""
+
+
 class GeeTestCrack:
     def __init__(self, gt: str, challenge: str, mouse_path_file: str = None, referer: str = "https://openid.13a.com/"):
         self.pic_path = None
+        self.pic_time = None
         self.s = None
         self.c = None
         self.referer = referer
@@ -576,6 +581,9 @@ Bm1Zzu+l8nSOqAurgQIDAQAB
         parsed = self._parse_jsonp(resp)
         self._debug_response(f"get_pic[{retry}]", parsed)
         self.last_pic = parsed
+        if parsed.get("status") == "error" and parsed.get("error") == "refresh too much":
+            raise CaptchaRefreshLimited("验证码刷新过于频繁，已被 GeeTest 限流 (refresh too much)")
+        self.pic_time = time.time()
         if "data" not in parsed:
             if "pic" in parsed:
                 data = parsed
@@ -588,40 +596,98 @@ Bm1Zzu+l8nSOqAurgQIDAQAB
         pic_url = "https://" + data["image_servers"][0][:-1] + data["pic"]
         return data["pic_type"], pic_url
 
+    def _build_tm(self, now: int, passtime: int) -> dict:
+        """生成与上报 passtime 一致的页面交互时间线（每次随机化，不再固定 5s）"""
+        page_load = now - passtime - random.randint(300, 900)
+        return {
+            "a": page_load,
+            "b": 0, "c": 0, "d": 0, "e": 0,
+            "f": page_load + random.randint(2, 8),
+            "g": page_load + random.randint(2, 8),
+            "h": page_load + random.randint(2, 8),
+            "i": page_load + random.randint(2, 8),
+            "j": page_load + random.randint(6, 14),
+            "k": 0,
+            "l": page_load + random.randint(8, 20),
+            "m": page_load + random.randint(30, 80),
+            "n": page_load + random.randint(32, 84),
+            "o": page_load + random.randint(38, 96),
+            "p": page_load + int(passtime * random.uniform(0.15, 0.3)),
+            "q": now - int(passtime * random.uniform(0.45, 0.65)),
+            "r": now - int(passtime * random.uniform(0.44, 0.64)),
+            "s": now - int(passtime * random.uniform(0.28, 0.42)),
+            "t": now - int(passtime * random.uniform(0.27, 0.41)),
+            "u": now - int(passtime * random.uniform(0.26, 0.40)),
+        }
+
+    def _build_mouse_path(self, points: list, now: int, passtime: int) -> list:
+        """按点击点位生成拟人化鼠标轨迹（每次全新生成，含每次点击的按下/抬起事件）"""
+        path = []
+        t = now - passtime - random.randint(200, 600)
+        prev_x, prev_y = 386, 217
+        for point in points:
+            # 九宫格布局按 col_row 推算像素位置，附随机抖动
+            try:
+                col, row = str(point).split("_")
+                target_x = 388 + (int(col) - 2) * 105 + random.randint(-8, 8)
+                target_y = 317 + (int(row) - 2) * 70 + random.randint(-8, 8)
+            except ValueError:
+                target_x = 388 + random.randint(-20, 20)
+                target_y = 317 + random.randint(-20, 20)
+            steps = random.randint(4, 8)
+            for i in range(1, steps + 1):
+                ratio = i / steps
+                x = int(prev_x + (target_x - prev_x) * ratio) + random.randint(-2, 2)
+                y = int(prev_y + (target_y - prev_y) * ratio) + random.randint(-2, 2)
+                t += random.randint(15, 60)
+                path.append(["move", x, y, t, "pointermove"])
+            t += random.randint(60, 160)
+            path.append(["down", target_x, target_y, t, "pointerdown"])
+            t += random.randint(1, 3)
+            path.append(["focus", t])
+            t += random.randint(70, 190)
+            path.append(["up", target_x, target_y, t, "pointerup"])
+            prev_x, prev_y = target_x, target_y
+        return path
+
     def verify(self, points: list) -> dict:
         """
         提交验证码点击结果
         points: 格式为 ["1_1", "2_3"] 的列表 (col_row)
         返回验证结果 dict
         """
+        # 真实耗时 + 随机化：取图后 sleep 到 3.5~7.5s 再提交，
+        # 上报 passtime 与真实墙钟间隔一致，避免 duration short
+        if self.pic_time is not None:
+            target = random.uniform(3.5, 7.5)
+            if time.time() - self.pic_time < target:
+                time.sleep(target - (time.time() - self.pic_time))
+            passtime = int((time.time() - self.pic_time) * 1000)
+        else:
+            passtime = random.randint(3500, 7500)
+        passtime = max(3000, min(passtime, 15000))
+
         u = self.enc_key
         now = int(time.time() * 1000)
         o = {
             "lang": "zh-cn",
-            "passtime": 1600,
+            "passtime": passtime,
             "a": ",".join(points),
             "pic": self.pic_path,
-            "tt": self.encode_mouse_path(self.mouse_path, self.c, self.s),
+            "tt": self.encode_mouse_path(
+                self._build_mouse_path(points, now, passtime), self.c, self.s
+            ),
             "ep": {
                 "ca": [
-                    {"x": 524, "y": 209, "t": 0, "dt": 1819},
-                    {"x": 558, "y": 299, "t": 0, "dt": 428},
-                    {"x": 563, "y": 95, "t": 0, "dt": 952},
-                    {"x": 670, "y": 407, "t": 3, "dt": 892},
+                    {"x": 524 + random.randint(-20, 20), "y": 209 + random.randint(-15, 15), "t": 0, "dt": random.randint(1200, 2400)},
+                    {"x": 558 + random.randint(-20, 20), "y": 299 + random.randint(-15, 15), "t": 0, "dt": random.randint(300, 700)},
+                    {"x": 563 + random.randint(-20, 20), "y": 95 + random.randint(-15, 15), "t": 0, "dt": random.randint(700, 1400)},
+                    {"x": 670 + random.randint(-20, 20), "y": 407 + random.randint(-15, 15), "t": random.randint(0, 3), "dt": random.randint(700, 1300)},
                 ],
                 "v": "3.1.2",
                 "$_FG": False,
                 "me": True,
-                "tm": {
-                    "a": now - 5000,
-                    "b": 0, "c": 0, "d": 0, "e": 0,
-                    "f": now - 4994, "g": now - 4994, "h": now - 4994,
-                    "i": now - 4994, "j": now - 4992,
-                    "k": 0,
-                    "l": now - 4990, "m": now - 4959, "n": now - 4958,
-                    "o": now - 4952, "p": now - 4905, "q": now - 2598,
-                    "r": now - 2598, "s": now - 1509, "t": now - 1509, "u": now - 1509,
-                },
+                "tm": self._build_tm(now, passtime),
             },
             "h9s9": "1816378497",
         }

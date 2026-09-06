@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+import random
 from pathlib import Path
 
 import httpx
@@ -18,7 +19,7 @@ from openai import OpenAI
 
 from urllib.parse import urljoin
 
-from geetest_crack import GeeTestCrack
+from geetest_crack import GeeTestCrack, CaptchaRefreshLimited
 
 # ── 加载环境变量 ──────────────────────────────────────────────
 load_dotenv(Path(__file__).parent / ".env")
@@ -147,13 +148,17 @@ def _solve_click_captcha(crack) -> str:
     """登录阶段的图片验证码求解 (与签到共用 AI 识别逻辑)"""
     for attempt in range(1, MAX_RETRIES + 1):
         print(f"\n  --- 登录验证码尝试 {attempt}/{MAX_RETRIES} ---")
-        pic_type, pic_url = crack.get_pic(0 if attempt == 1 else attempt)
+        try:
+            pic_type, pic_url = crack.get_pic(0 if attempt == 1 else attempt)
+        except CaptchaRefreshLimited as e:
+            print(f"  ✗ {e}，终止剩余重试")
+            break
         print(f"  验证码类型: {pic_type}")
 
         points = _recognize_captcha(pic_url, pic_type)
         if not points:
             print("  ✗ 识别失败，重试 ...")
-            time.sleep(2)
+            time.sleep(min(2 ** attempt, 8) + random.uniform(0, 1))
             continue
         print(f"  识别结果: {points}")
 
@@ -396,13 +401,17 @@ def sign_in(client: httpx.Client) -> bool:
     for attempt in range(1, MAX_RETRIES + 1):
         print(f"\n  --- 验证码尝试 {attempt}/{MAX_RETRIES} ---")
 
-        pic_type, pic_url = crack.get_pic(0 if attempt == 1 else attempt)
+        try:
+            pic_type, pic_url = crack.get_pic(0 if attempt == 1 else attempt)
+        except CaptchaRefreshLimited as e:
+            print(f"  ✗ {e}，终止剩余重试，等待下个调度周期")
+            break
         print(f"  验证码类型: {pic_type}")
 
         points = _recognize_captcha(pic_url, pic_type)
         if not points:
             print("  ✗ 识别失败，重试 ...")
-            time.sleep(2)
+            time.sleep(min(2 ** attempt, 8) + random.uniform(0, 1))
             continue
         print(f"  识别结果: {points}")
 
@@ -415,7 +424,7 @@ def sign_in(client: httpx.Client) -> bool:
             break
         else:
             print(f"  ✗ 验证失败，重试 ...")
-            time.sleep(2)
+            time.sleep(min(2 ** attempt, 8) + random.uniform(0, 1))
 
     crack.close()
 
