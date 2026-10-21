@@ -23,8 +23,38 @@ BASE_DIR = Path(__file__).resolve().parent
 LOG_FILE = BASE_DIR / "signin.log"
 MAIN_SCRIPT = BASE_DIR / "auto_signin_http.py"
 
-# 日志尾部追加到通知里的行数
-LOG_TAIL_LINES = 30
+# 通知中失败原因的展示上限
+MAX_ERROR_CHARS = 120
+
+
+def extract_sign_message(output: str) -> str:
+    """从签到输出中提取 API 返回的成功文案。"""
+    match = re.search(r'签到响应: "(.+?)"', output)
+    return match.group(1).strip() if match else "签到成功"
+
+
+def extract_error_message(output: str) -> str:
+    """从签到输出中提取最后一条失败原因，并清理多余信息。"""
+    reason = ""
+    for line in reversed(output.splitlines()):
+        line = line.strip()
+        if line.startswith("✗ 流程出错"):
+            reason = re.sub(r"^✗ 流程出错[:：]\s*", "", line)
+            break
+        if line.startswith("✗ 签到可能失败"):
+            reason = "签到结果未确认"
+            break
+
+    match = re.search(
+        r"""['"]message['"]\s*:\s*['"](.+?)['"]\s*,\s*['"]request_id['"]""",
+        reason,
+    )
+    if match:
+        reason = match.group(1)
+    reason = re.sub(r"\s+", " ", reason).strip()
+    if len(reason) > MAX_ERROR_CHARS:
+        reason = reason[:MAX_ERROR_CHARS].rstrip() + "…"
+    return reason or "签到失败，详情见 signin.log"
 
 
 def serverchan_push(sendkey: str, title: str, desp: str) -> bool:
@@ -77,14 +107,9 @@ def main() -> int:
     success = proc.returncode == 0 and "✓ 签到成功" in output
     elapsed = time.time() - start
 
-    title = "SakuraFRP 自动签到成功" if success else "SakuraFRP 自动签到失败"
-    tail = "\n".join(output.splitlines()[-LOG_TAIL_LINES:])
-    desp = (
-        f"- 时间: {datetime.now():%Y-%m-%d %H:%M:%S}"
-        f"\n- 结果: {'成功' if success else '失败'}"
-        f"（耗时 {elapsed:.1f}s，退出码 {proc.returncode}）"
-        f"\n\n**日志末尾**:\n\n```text\n{tail}\n```"
-    )
+    title = " 成功 SakuraFRP" if success else " 失败 SakuraFRP"
+    detail = extract_sign_message(output) if success else extract_error_message(output)
+    desp = f"{detail}\n\n{datetime.now():%Y-%m-%d %H:%M:%S} · 耗时 {elapsed:.1f}s"
 
     if not sendkey:
         print("未配置 SERVERCHAN_SENDKEY，跳过 Server酱 推送")
