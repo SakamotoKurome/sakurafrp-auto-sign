@@ -27,6 +27,10 @@ class CaptchaRefreshLimited(RuntimeError):
     """GeeTest 限流（refresh too much）异常，应终止重试而非继续刷新"""
 
 
+class CaptchaExpired(RuntimeError):
+    """GeeTest challenge 已失效或过期，需要重新获取 gt + challenge"""
+
+
 class GeeTestCrack:
     def __init__(self, gt: str, challenge: str, mouse_path_file: str = None, referer: str = "https://openid.13a.com/"):
         self.pic_path = None
@@ -581,8 +585,13 @@ Bm1Zzu+l8nSOqAurgQIDAQAB
         parsed = self._parse_jsonp(resp)
         self._debug_response(f"get_pic[{retry}]", parsed)
         self.last_pic = parsed
-        if parsed.get("status") == "error" and parsed.get("error") == "refresh too much":
-            raise CaptchaRefreshLimited("验证码刷新过于频繁，已被 GeeTest 限流 (refresh too much)")
+        if parsed.get("status") == "error":
+            error = parsed.get("error")
+            error_code = parsed.get("error_code")
+            if error == "refresh too much":
+                raise CaptchaRefreshLimited("验证码刷新过于频繁，已被 GeeTest 限流 (refresh too much)")
+            if error == "not proof" or error_code == "error_21":
+                raise CaptchaExpired("验证码 challenge 已失效或过期 (not proof)")
         self.pic_time = time.time()
         if "data" not in parsed:
             if "pic" in parsed:

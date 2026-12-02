@@ -19,7 +19,7 @@ from openai import OpenAI
 
 from urllib.parse import urljoin
 
-from geetest_crack import GeeTestCrack, CaptchaRefreshLimited
+from geetest_crack import GeeTestCrack, CaptchaRefreshLimited, CaptchaExpired
 
 # ── 加载环境变量 ──────────────────────────────────────────────
 load_dotenv(Path(__file__).parent / ".env")
@@ -31,6 +31,13 @@ CAPTCHA_API_KEY = os.getenv("CAPTCHA_API_KEY", "")
 CAPTCHA_MODEL = os.getenv("CAPTCHA_MODEL", "gpt-4o")
 
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "10"))
+
+# AI 识别超时与重试：避免单次识别拖过 GeeTest challenge 的有效期
+CAPTCHA_AI_TIMEOUT = float(os.getenv("CAPTCHA_AI_TIMEOUT", "30"))
+CAPTCHA_AI_RETRIES = int(os.getenv("CAPTCHA_AI_RETRIES", "1"))
+
+# challenge 从取图到提交的最长使用时间（秒），超过则重新获取
+CAPTCHA_MAX_AGE = float(os.getenv("CAPTCHA_MAX_AGE", "120"))
 
 MOUSE_PATH_FILE = str(Path(__file__).parent / "mousepath.json")
 
@@ -144,36 +151,122 @@ def _strip_json_fence(text: str) -> str:
     return text
 
 
-def _solve_click_captcha(crack) -> str:
-    """登录阶段的图片验证码求解 (与签到共用 AI 识别逻辑)"""
-    for attempt in range(1, MAX_RETRIES + 1):
-        print(f"\n  --- 登录验证码尝试 {attempt}/{MAX_RETRIES} ---")
-        try:
-            pic_type, pic_url = crack.get_pic(0 if attempt == 1 else attempt)
-        except CaptchaRefreshLimited as e:
-            print(f"  ✗ {e}，终止剩余重试")
-            break
-        print(f"  验证码类型: {pic_type}")
+def _new_geetest_crack(gt: str, challenge: str, referer: str) -> GeeTestCrack:
+    """创建 GeeTestCrack 并完成第一轮握手"""
+    crack = GeeTestCrack(gt, challenge, MOUSE_PATH_FILE, referer=referer)
+    crack.get_type()
+    crack.get_c_s()
+    crack.ajax()
+    return crack
 
-        points = _recognize_captcha(pic_url, pic_type)
-        if not points:
-            print("  ✗ 识别失败，重试 ...")
-            time.sleep(min(2 ** attempt, 8) + random.uniform(0, 1))
-            continue
-        print(f"  识别结果: {points}")
 
-        result = crack.verify(points)
-        print(f"  验证结果: {result}")
+def _fetch_openid_captcha(client: httpx.Client) -> tuple:
+    """从 OpenID 登录页获取 GeeTest gt + challenge"""
+    resp = client.get(
+        "https://openid.13a.com/cgi/captcha?login",
+        headers={"referer": "https://openid.13a.com/login", **OPENID_AJAX_HEADERS},
+    )
+    captcha_data = resp.json()
+    if not captcha_data.get("success"):
+        raise RuntimeError(f"获取验证码配置失败: {captcha_data}")
+    return captcha_data["message"]["gt"], captcha_data["message"]["challenge"]
 
-        if result.get("status") == "success" and result.get("data", {}).get("result") == "success":
-            validate = result["data"]["validate"]
-            print("  ✓ 验证码通过!")
-            return validate
-        else:
+
+def _refresh_openid_crack(client: httpx.Client) -> GeeTestCrack:
+    """重新获取登录验证码配置并重建 crack"""
+    gt, challenge = _fetch_openid_captcha(client)
+    print(f"  新 GT: {gt[:16]}...  Challenge: {challenge[:16]}...")
+    return _new_geetest_crack(gt, challenge, "https://openid.13a.com/")
+
+
+def _fetch_sign_captcha(client: httpx.Client) -> tuple:
+    """从 natfrp 签到接口获取 GeeTest gt + challenge"""
+    resp = client.get("https://www.natfrp.com/cgi/v4/user/sign?gt")
+    try:
+        geetest_data = resp.json()
+    except Exception:
+        # 可能返回 JSONP 或其他格式
+        print(f"  签到 GeeTest 响应: {resp.text[:200]}...")
+        import re
+
+        match = re.search(r'\((.+)\)', resp.text, re.DOTALL)
+        if not match:
+            raise RuntimeError(f"无法解析签到 GeeTest 数据: {resp.text[:200]}")
+        geetest_data = json.loads(match.group(1))
+
+    if "gt" not in geetest_data:
+        raise RuntimeError(f"签到 GeeTest 数据格式异常: {geetest_data}")
+    return geetest_data["gt"], geetest_data["challenge"]
+
+
+def _refresh_sign_crack(client: httpx.Client) -> GeeTestCrack:
+    """重新获取签到验证码配置并重建 crack"""
+    gt, challenge = _fetch_sign_captcha(client)
+    print(f"  新 GT: {gt[:16]}...  Challenge: {challenge[:16]}...")
+    return _new_geetest_crack(gt, challenge, "https://openid.13a.com/")
+
+
+def _is_captcha_expired(result: dict) -> bool:
+    """GeeTest 返回 not proof / error_21 表示 challenge 已失效"""
+    return result.get("status") == "error" and (
+        result.get("error") == "not proof" or result.get("error_code") == "error_21"
+    )
+
+
+def _solve_click_captcha(crack, refresh_crack) -> tuple:
+    """登录阶段的图片验证码求解，返回 (validate, challenge)"""
+    fresh = True
+    try:
+        for attempt in range(1, MAX_RETRIES + 1):
+            print(f"\n  --- 登录验证码尝试 {attempt}/{MAX_RETRIES} ---")
+            try:
+                pic_type, pic_url = crack.get_pic(0 if fresh or attempt == 1 else attempt)
+            except CaptchaRefreshLimited as e:
+                print(f"  ✗ {e}，终止剩余重试")
+                break
+            except CaptchaExpired as e:
+                print(f"  ✗ {e}，重新获取验证码 ...")
+                crack.close()
+                crack = refresh_crack()
+                fresh = True
+                continue
+            fresh = False
+            print(f"  验证码类型: {pic_type}")
+
+            points = _recognize_captcha(pic_url, pic_type)
+            if crack.pic_time and time.time() - crack.pic_time > CAPTCHA_MAX_AGE:
+                print("  ✗ 识别耗时过长，验证码可能已过期，重新获取 ...")
+                crack.close()
+                crack = refresh_crack()
+                fresh = True
+                continue
+            if not points:
+                print("  ✗ 识别失败，重试 ...")
+                time.sleep(min(2 ** attempt, 8) + random.uniform(0, 1))
+                continue
+            print(f"  识别结果: {points}")
+
+            result = crack.verify(points)
+            print(f"  验证结果: {result}")
+
+            if result.get("status") == "success" and result.get("data", {}).get("result") == "success":
+                validate = result["data"]["validate"]
+                print("  ✓ 验证码通过!")
+                return validate, crack.challenge
+
+            if _is_captcha_expired(result):
+                print("  ✗ 验证码已失效，重新获取 ...")
+                crack.close()
+                crack = refresh_crack()
+                fresh = True
+                continue
+
             print("  ✗ 验证失败，重试 ...")
             time.sleep(2)
 
-    raise RuntimeError(f"登录验证码重试 {MAX_RETRIES} 次均失败")
+        raise RuntimeError(f"登录验证码重试 {MAX_RETRIES} 次均失败")
+    finally:
+        crack.close()
 
 
 
@@ -192,29 +285,18 @@ def login() -> httpx.Client:
 
     # 1.1 获取 OpenID 的 GeeTest 配置
     print("  获取验证码配置 ...")
-    resp = client.get(
-        "https://openid.13a.com/cgi/captcha?login",
-        headers={"referer": "https://openid.13a.com/login", **OPENID_AJAX_HEADERS},
-    )
-    captcha_data = resp.json()
-    if not captcha_data.get("success"):
-        raise RuntimeError(f"获取验证码配置失败: {captcha_data}")
-
-    gt = captcha_data["message"]["gt"]
-    challenge = captcha_data["message"]["challenge"]
+    gt, challenge = _fetch_openid_captcha(client)
     print(f"  GT: {gt[:16]}...  Challenge: {challenge[:16]}...")
 
     # 1.2 第一轮 GeeTest 交互，浏览器登录流在这里就拿到 validate
     print("  执行登录验证码握手 ...")
-    crack = GeeTestCrack(gt, challenge, MOUSE_PATH_FILE, referer="https://openid.13a.com/")
-    crack.get_type()
-    crack.get_c_s()
-    ajax_result = crack.ajax()
+    crack = _new_geetest_crack(gt, challenge, "https://openid.13a.com/")
+    ajax_result = crack.last_ajax
 
     validate = ajax_result.get("validate")
     print(f"  ajax 返回: {json.dumps(ajax_result, ensure_ascii=False)[:200]}...")
     if ajax_result.get("result") == "click":
-        validate = _solve_click_captcha(crack)
+        validate, challenge = _solve_click_captcha(crack, lambda: _refresh_openid_crack(client))
     elif not validate:
         crack.close()
         raise RuntimeError(f"登录验证码未返回 validate: {ajax_result}")
@@ -274,29 +356,18 @@ def login_with_redirects() -> httpx.Client:
 
     # 1.1 获取 OpenID 的 GeeTest 配置
     print("  获取验证码配置 ...")
-    resp = client.get(
-        "https://openid.13a.com/cgi/captcha?login",
-        headers={"referer": "https://openid.13a.com/login", **OPENID_AJAX_HEADERS},
-    )
-    captcha_data = resp.json()
-    if not captcha_data.get("success"):
-        raise RuntimeError(f"获取验证码配置失败: {captcha_data}")
-
-    gt = captcha_data["message"]["gt"]
-    challenge = captcha_data["message"]["challenge"]
+    gt, challenge = _fetch_openid_captcha(client)
     print(f"  GT: {gt[:16]}...  Challenge: {challenge[:16]}...")
 
     # 1.2 第一轮 GeeTest 交互，浏览器登录流在这里就拿到 validate
     print("  执行登录验证码握手 ...")
-    crack = GeeTestCrack(gt, challenge, MOUSE_PATH_FILE, referer="https://openid.13a.com/")
-    crack.get_type()
-    crack.get_c_s()
-    ajax_result = crack.ajax()
+    crack = _new_geetest_crack(gt, challenge, "https://openid.13a.com/")
+    ajax_result = crack.last_ajax
 
     validate = ajax_result.get("validate")
     print(f"  ajax 返回: {json.dumps(ajax_result, ensure_ascii=False)[:200]}...")
     if ajax_result.get("result") == "click":
-        validate = _solve_click_captcha(crack)
+        validate, challenge = _solve_click_captcha(crack, lambda: _refresh_openid_crack(client))
     elif not validate:
         crack.close()
         raise RuntimeError(f"登录验证码未返回 validate: {ajax_result}")
@@ -368,68 +439,71 @@ def sign_in(client: httpx.Client) -> bool:
 
     # 2.2 获取签到的 GeeTest 配置
     print("  获取签到验证码配置 ...")
-    resp = client.get("https://www.natfrp.com/cgi/v4/user/sign?gt")
-    try:
-        geetest_data = resp.json()
-    except Exception:
-        # 可能返回 JSONP 或其他格式
-        print(f"  签到 GeeTest 响应: {resp.text[:200]}...")
-        # 尝试从响应中提取 JSON
-        import re
-        match = re.search(r'\((.+)\)', resp.text, re.DOTALL)
-        if match:
-            geetest_data = json.loads(match.group(1))
-        else:
-            raise RuntimeError(f"无法解析签到 GeeTest 数据: {resp.text[:200]}")
-
-    if "gt" not in geetest_data:
-        raise RuntimeError(f"签到 GeeTest 数据格式异常: {geetest_data}")
-
-    gt = geetest_data["gt"]
-    challenge = geetest_data["challenge"]
+    gt, challenge = _fetch_sign_captcha(client)
     print(f"  GT: {gt[:16]}...  Challenge: {challenge[:16]}...")
 
     # 2.3 破解 GeeTest
     print("  破解签到验证码 ...")
-    crack = GeeTestCrack(gt, challenge, MOUSE_PATH_FILE, referer="https://openid.13a.com/")
-    crack.get_type()
-    crack.get_c_s()
-    crack.ajax()
+    crack = _new_geetest_crack(gt, challenge, "https://openid.13a.com/")
 
     # 2.4 获取验证码图片并识别 (带重试)
     validate = None
-    for attempt in range(1, MAX_RETRIES + 1):
-        print(f"\n  --- 验证码尝试 {attempt}/{MAX_RETRIES} ---")
+    fresh = True
+    try:
+        for attempt in range(1, MAX_RETRIES + 1):
+            print(f"\n  --- 验证码尝试 {attempt}/{MAX_RETRIES} ---")
 
-        try:
-            pic_type, pic_url = crack.get_pic(0 if attempt == 1 else attempt)
-        except CaptchaRefreshLimited as e:
-            print(f"  ✗ {e}，终止剩余重试，等待下个调度周期")
-            break
-        print(f"  验证码类型: {pic_type}")
+            try:
+                pic_type, pic_url = crack.get_pic(0 if fresh or attempt == 1 else attempt)
+            except CaptchaRefreshLimited as e:
+                print(f"  ✗ {e}，终止剩余重试，等待下个调度周期")
+                break
+            except CaptchaExpired as e:
+                print(f"  ✗ {e}，重新获取验证码 ...")
+                crack.close()
+                crack = _refresh_sign_crack(client)
+                fresh = True
+                continue
+            fresh = False
+            print(f"  验证码类型: {pic_type}")
 
-        points = _recognize_captcha(pic_url, pic_type)
-        if not points:
-            print("  ✗ 识别失败，重试 ...")
-            time.sleep(min(2 ** attempt, 8) + random.uniform(0, 1))
-            continue
-        print(f"  识别结果: {points}")
+            points = _recognize_captcha(pic_url, pic_type)
+            if crack.pic_time and time.time() - crack.pic_time > CAPTCHA_MAX_AGE:
+                print("  ✗ 识别耗时过长，验证码可能已过期，重新获取 ...")
+                crack.close()
+                crack = _refresh_sign_crack(client)
+                fresh = True
+                continue
+            if not points:
+                print("  ✗ 识别失败，重试 ...")
+                time.sleep(min(2 ** attempt, 8) + random.uniform(0, 1))
+                continue
+            print(f"  识别结果: {points}")
 
-        result = crack.verify(points)
-        print(f"  验证结果: {result}")
+            result = crack.verify(points)
+            print(f"  验证结果: {result}")
 
-        if result.get("status") == "success" and result.get("data", {}).get("result") == "success":
-            validate = result["data"]["validate"]
-            print(f"  ✓ 验证码通过!")
-            break
-        else:
+            if result.get("status") == "success" and result.get("data", {}).get("result") == "success":
+                validate = result["data"]["validate"]
+                print(f"  ✓ 验证码通过!")
+                break
+
+            if _is_captcha_expired(result):
+                print("  ✗ 验证码已失效，重新获取 ...")
+                crack.close()
+                crack = _refresh_sign_crack(client)
+                fresh = True
+                continue
+
             print(f"  ✗ 验证失败，重试 ...")
             time.sleep(min(2 ** attempt, 8) + random.uniform(0, 1))
-
-    crack.close()
+    finally:
+        crack.close()
 
     if not validate:
         raise RuntimeError(f"验证码重试 {MAX_RETRIES} 次均失败")
+
+    challenge = crack.challenge
 
     # 2.5 POST 签到
     print("  提交签到 ...")
@@ -458,25 +532,15 @@ def sign_in(client: httpx.Client) -> bool:
 
 # ── 验证码识别 ────────────────────────────────────────────────
 
-def _recognize_captcha(image_url: str, pic_type: str) -> list:
-    """
-    调用多模态 AI 识别验证码图片
-    返回点击坐标列表，格式为 ["col_row", ...]
-    """
-    if not CAPTCHA_API_KEY:
-        print("  ✗ 未配置 CAPTCHA_API_KEY")
-        return []
-
-    client = OpenAI(base_url=CAPTCHA_API_BASE, api_key=CAPTCHA_API_KEY)
-
-    if pic_type == "nine":
-        # 九宫格验证码
-        prompt = (
-            '这是一个九宫格验证码。请按从左到右、从上到下的顺序识别每个格子里的物品名称，'
-            '最后识别左下角的参考图。输出格式为JSON：{"1":"名称", "2":"名称", ..., "10":"参考图名称"}。'
-            '名称要简洁，参考图名称必须是九宫格里已有的名称。若有类似物品（如气球与热气球），请统一名称。'
-            '只输出JSON，不要其他文字。'
-        )
+def _request_captcha_vision(prompt: str, image_url: str) -> str:
+    """请求多模态模型识别验证码，失败时返回空字符串"""
+    client = OpenAI(
+        base_url=CAPTCHA_API_BASE,
+        api_key=CAPTCHA_API_KEY,
+        timeout=CAPTCHA_AI_TIMEOUT,
+        max_retries=CAPTCHA_AI_RETRIES,
+    )
+    try:
         response = client.chat.completions.create(
             model=CAPTCHA_MODEL,
             messages=[{
@@ -488,13 +552,39 @@ def _recognize_captcha(image_url: str, pic_type: str) -> list:
             }],
             stream=False,
         )
-        result_text = _strip_json_fence(_extract_message_content(response))
+    except Exception as e:
+        print(f"  ✗ AI 识别请求失败: {e}")
+        return ""
+
+    result_text = _strip_json_fence(_extract_message_content(response))
+    if not result_text:
+        choices = getattr(response, "choices", None) or []
+        if choices:
+            message = getattr(choices[0], "message", None)
+            if message and getattr(message, "refusal", None):
+                print(f"  AI 拒绝识别: {message.refusal}")
+    return result_text
+
+
+def _recognize_captcha(image_url: str, pic_type: str) -> list:
+    """
+    调用多模态 AI 识别验证码图片
+    返回点击坐标列表，格式为 ["col_row", ...]
+    """
+    if not CAPTCHA_API_KEY:
+        print("  ✗ 未配置 CAPTCHA_API_KEY")
+        return []
+
+    if pic_type == "nine":
+        # 九宫格验证码
+        prompt = (
+            '这是一个九宫格验证码。请按从左到右、从上到下的顺序识别每个格子里的物品名称，'
+            '最后识别左下角的参考图。输出格式为JSON：{"1":"名称", "2":"名称", ..., "10":"参考图名称"}。'
+            '名称要简洁，参考图名称必须是九宫格里已有的名称。若有类似物品（如气球与热气球），请统一名称。'
+            '只输出JSON，不要其他文字。'
+        )
+        result_text = _request_captcha_vision(prompt, image_url)
         if not result_text:
-            choices = getattr(response, "choices", None) or []
-            if choices:
-                message = getattr(choices[0], "message", None)
-                if message and getattr(message, "refusal", None):
-                    print(f"  AI 拒绝识别: {message.refusal}")
             return []
         print(f"  AI 识别原始结果: {result_text}")
 
@@ -533,24 +623,8 @@ def _recognize_captcha(image_url: str, pic_type: str) -> list:
             '[{"x": 100, "y": 200}, ...]。坐标原点在左上角。'
             '只输出JSON，不要其他文字。'
         )
-        response = client.chat.completions.create(
-            model=CAPTCHA_MODEL,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": image_url}},
-                ],
-            }],
-            stream=False,
-        )
-        result_text = _strip_json_fence(_extract_message_content(response))
+        result_text = _request_captcha_vision(prompt, image_url)
         if not result_text:
-            choices = getattr(response, "choices", None) or []
-            if choices:
-                message = getattr(choices[0], "message", None)
-                if message and getattr(message, "refusal", None):
-                    print(f"  AI 拒绝识别: {message.refusal}")
             return []
         print(f"  AI 识别原始结果: {result_text}")
 

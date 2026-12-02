@@ -34,6 +34,13 @@ CAPTCHA_MODEL=gpt-4o
 
 # 验证码最大重试次数（可选，默认 10）
 MAX_RETRIES=10
+
+# AI 识别超时与重试（可选，默认 30 秒 / 1 次）
+CAPTCHA_AI_TIMEOUT=30
+CAPTCHA_AI_RETRIES=1
+
+# 验证码 challenge 最长使用时间（可选，默认 120 秒）
+CAPTCHA_MAX_AGE=120
 ```
 
 ### 3. 运行
@@ -81,6 +88,9 @@ docker compose run --rm signin
 | `CAPTCHA_API_KEY` | 是 | - | API Key |
 | `CAPTCHA_MODEL` | 否 | `gpt-4o` | 多模态模型名称 |
 | `MAX_RETRIES` | 否 | `10` | 验证码最大重试次数 |
+| `CAPTCHA_AI_TIMEOUT` | 否 | `30` | 单次 AI 识别请求超时（秒） |
+| `CAPTCHA_AI_RETRIES` | 否 | `1` | AI 识别请求重试次数 |
+| `CAPTCHA_MAX_AGE` | 否 | `120` | challenge 取图后最长等待时间（秒），超时重新获取 |
 
 ## 项目结构
 
